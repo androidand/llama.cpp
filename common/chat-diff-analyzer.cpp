@@ -100,18 +100,40 @@ static std::vector<std::function<void(const common_chat_template & tmpl, autopar
               LOG_DBG(ANSI_ORANGE "[Patch: Functionary 3.1]\n" ANSI_RESET);
           }
       },
-      // DeepSeek-R1-Distill-Qwen
+      // DeepSeek-R1 tool-call markers (R1-Distill-*, DeepSeek-V3-derived templates,
+      // llama.cpp's own models/templates/llama-cpp-deepseek-r1.jinja, AMD Instella-MoE)
       [](const common_chat_template & tmpl, autoparser & analysis) -> void {
-          if (tmpl.src.find(
-                  "{{'<｜Assistant｜><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>' + tool['type'] + '<｜tool▁sep｜>'") !=
-              std::string::npos) {
+          // Match on the presence of the marker set rather than on one exact jinja
+          // source expression. The previous check required the literal text
+          //   {{'<｜Assistant｜><｜tool▁calls▁begin｜><｜tool▁call▁begin｜>' + tool['type'] + '<｜tool▁sep｜>'
+          // which is byte-fragile: any reflow, requote or whitespace-control variant
+          // silently disarms detection, leaving no tool parser and no grammar — so
+          // tool_choice:"required" degrades to unconstrained generation and emitted
+          // calls are never turned into tool_calls.
+          //
+          // It did not even match llama.cpp's own tools-capable R1 template, which
+          // emits {{- '<｜Assistant｜><｜tool▁calls▁begin｜>' -}} (whitespace-control
+          // form, per-call markers written separately).
+          //
+          // Any template carrying all four of these markers is a DeepSeek tool
+          // template. Same idiom as the Nemotron Nano v2 patch below.
+          if (tmpl.src.find("<｜tool▁calls▁begin｜>") != std::string::npos &&
+              tmpl.src.find("<｜tool▁call▁begin｜>")  != std::string::npos &&
+              tmpl.src.find("<｜tool▁sep｜>")         != std::string::npos &&
+              tmpl.src.find("<｜tool▁call▁end｜>")    != std::string::npos) {
+              // Without an explicit mode the field keeps its default tool_format::NONE
+              // ("No tool support detected"), so every marker set below is populated and
+              // then discarded downstream: no parser is built, no grammar is attached,
+              // and tool_choice:"required" silently degrades to free generation. The
+              // DeepSeek call shape is a tag wrapper around a ```json payload.
+              analysis.tools.format.mode           = tool_format::TAG_WITH_JSON;
               analysis.tools.format.section_start  = "<｜tool▁calls▁begin｜>";
               analysis.tools.format.section_end    = "<｜tool▁calls▁end｜>";
               analysis.tools.format.per_call_start = "<｜tool▁call▁begin｜>function";
               analysis.tools.function.name_prefix  = "<｜tool▁sep｜>";
               analysis.tools.format.per_call_end   = "<｜tool▁call▁end｜>";
               analysis.tools.function.close        = "```";
-              LOG_DBG(ANSI_ORANGE "[Patch: DeepSeek-R1-Distill-Qwen]\n" ANSI_RESET);
+              LOG_DBG(ANSI_ORANGE "[Patch: DeepSeek-R1 tool markers]\n" ANSI_RESET);
           }
       },
       // Nemotron Nano v2
