@@ -11,12 +11,36 @@
 #include <string>
 #include <vector>
 
+// Matches tag sequences in the generated stream.
+//
+// When a vocab is available, matching happens in text space: each pattern is
+// detokenized once, generated tokens are appended piece-by-piece to a rolling
+// tail buffer, and patterns are searched as substrings. This is required for
+// models whose tags are plain text rather than special tokens (e.g. a literal
+// "<think>"): the tokenizer merges tag characters with adjacent text ("&gt;"
+// + "\n" -> "&gt;\n"), so the token IDs of the standalone tag never appear in
+// the stream and token-space matching can never fire.
+//
+// Without a vocab (tests), matching falls back to exact token sequences.
 struct token_matcher {
     std::vector<llama_tokens> seqs;
     common_aho_corasick ac;
     size_t state = 0;
 
-    token_matcher(const std::vector<llama_tokens> & seqs) : seqs(collect(seqs)), ac(build_trie(this->seqs)) {}
+    const llama_vocab * vocab = nullptr;
+    std::vector<std::string> pats;   // detokenized patterns, parallel to seqs
+    std::string tail;                // rolling window of recent generated text
+    size_t max_pat_len = 0;
+
+    token_matcher(const llama_vocab * vocab, const std::vector<llama_tokens> & seqs) :
+            seqs(collect(seqs)), ac(build_trie(this->seqs)), vocab(vocab) {
+        if (vocab != nullptr) {
+            for (const auto & seq : this->seqs) {
+                pats.push_back(common_detokenize(vocab, seq, true));
+                max_pat_len = std::max(max_pat_len, pats.back().size());
+            }
+        }
+    }
 
     static std::vector<llama_tokens> collect(const std::vector<llama_tokens> & seqs) {
         std::vector<llama_tokens> res;
@@ -36,17 +60,58 @@ struct token_matcher {
         return t;
     }
 
-    // returns the index into seqs of the longest sequence ending at this token, or -1
+    // returns the index into seqs of the longest matched sequence, or -1
     int32_t advance(llama_token token) {
-        state = ac.next(state, (uint32_t) token);
-        const int32_t p = ac.match_pattern(state);
-        if (p >= 0) {
-            state = 0;
+        if (vocab == nullptr) {
+            state = ac.next(state, (uint32_t) token);
+            const int32_t p = ac.match_pattern(state);
+            if (p >= 0) {
+                state = 0;
+            }
+            return p;
         }
-        return p;
+
+        const std::string piece = common_token_to_piece(vocab, token, true);
+        if (piece.empty()) {
+            return -1;
+        }
+        tail += piece;
+
+        // any pattern fully contained in the previous tail would have matched
+        // on an earlier advance, so a hit here always involves the new piece
+        int32_t best     = -1;
+        size_t  best_end = 0;
+        size_t  best_len = 0;
+        for (size_t i = 0; i < pats.size(); i++) {
+            const auto & pat = pats[i];
+            if (pat.empty()) {
+                continue;
+            }
+            const size_t pos = tail.rfind(pat);
+            if (pos == std::string::npos) {
+                continue;
+            }
+            const size_t end = pos + pat.size();
+            if (end > best_end || (end == best_end && pat.size() > best_len)) {
+                best     = (int32_t) i;
+                best_end = end;
+                best_len = pat.size();
+            }
+        }
+        if (best >= 0) {
+            tail.clear();
+            return best;
+        }
+        if (max_pat_len > 0 && tail.size() > max_pat_len - 1) {
+            tail.erase(0, tail.size() - (max_pat_len - 1));
+        }
+        return -1;
     }
 
-    void reset() { state = 0; }
+    void reset() {
+        state = 0;
+        tail.clear();
+    }
 };
 
 struct common_reasoning_budget_ctx {
@@ -244,8 +309,8 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         /* .iface = */ &common_reasoning_budget_i,
         /* .ctx   = */ new common_reasoning_budget_ctx {
             /* .vocab         = */ vocab,
-            /* .start_matcher = */ token_matcher(start_seqs),
-            /* .end_matcher   = */ token_matcher(end_seqs),
+            /* .start_matcher = */ token_matcher(vocab, start_seqs),
+            /* .end_matcher   = */ token_matcher(vocab, end_seqs),
             /* .forced_tokens = */ forced_tokens,
             /* .budget        = */ budget,
             /* .remaining     = */ budget,
