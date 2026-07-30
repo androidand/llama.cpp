@@ -3282,7 +3282,31 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
         }
         LOG_WRN("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), effective_input.substr(result.end).c_str());
         LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, common_chat_format_name(params.format), effective_input.c_str());
-        throw std::runtime_error(std::string("The model produced output that does not match the expected ") + common_chat_format_name(params.format) + " format");
+
+        // Degrade gracefully instead of failing the whole request: map whatever
+        // was parsed and return the unparsed remainder as plain content. A
+        // malformed response the client can see beats an HTTP 500.
+        common_chat_msg fallback;
+        fallback.role = "assistant";
+        {
+            std::unique_ptr<common_chat_peg_mapper> mapper;
+            if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
+                mapper = std::make_unique<common_chat_peg_gemma4_mapper>(fallback);
+            } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
+                mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(fallback);
+            } else {
+                mapper = std::make_unique<common_chat_peg_mapper>(fallback);
+            }
+            mapper->from_ast(ctx.ast, result);
+        }
+        std::string tail = effective_input.substr(result.end);
+        // when nothing parsed at all, don't resurface the generation prompt
+        if (result.end == 0 && !params.generation_prompt.empty() &&
+            tail.rfind(params.generation_prompt, 0) == 0) {
+            tail = tail.substr(params.generation_prompt.size());
+        }
+        fallback.content += tail;
+        return fallback;
     }
 
     common_chat_msg msg;
