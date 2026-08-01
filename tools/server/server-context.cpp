@@ -1245,8 +1245,11 @@ private:
 
         int n_ctx_slot = llama_n_ctx_seq(ctx_tgt);
         if (n_ctx_slot > n_ctx_train) {
-            SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - capping\n", n_ctx_slot, n_ctx_train);
-            n_ctx_slot = n_ctx_train;
+            // Honor the requested context: the operator asked for it explicitly
+            // via --ctx-size. Warn instead of silently capping — quality beyond
+            // the trained window is the user's informed tradeoff to make.
+            SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - quality may degrade beyond the trained window\n",
+                    n_ctx_slot, n_ctx_train);
         }
 
         slots.clear();
